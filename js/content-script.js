@@ -1,6 +1,12 @@
 let globalConfig = null;
 let scoreData = null;
 
+// 查老师 Pro 镜像的教师页是 /teacher/<id>，原站是 /t/<id>
+function teacherPageUrl(id) {
+    let base = String(globalConfig.chaLaoShiUrl || '').replace(/\/+$/, '');
+    return base + (base.includes('xhuya.cn') ? '/teacher/' : '/t/') + id;
+}
+
 /**
  * 主运行逻辑
  */
@@ -237,28 +243,41 @@ async function loadScoreData(element, time = 0) {
             //html处理出 教师姓名 以<br/>作为分隔符
             teacherNames = teacherNameHTML.split('<br>');
             // console.log('教师姓名', teacherNames);
+            // 同名老师用开课学院区分：查老师数据里 xy 是学院 id，开课学院写在 panel 标题里
+            let collegeId = null;
+            try {
+                let headingText = $(element).text() || '';
+                let matchedCollege = (scoreData.colleges || []).find((c) => c.name && headingText.includes(c.name));
+                if (matchedCollege) collegeId = matchedCollege.id;
+            } catch (e) { }
 
             //根据教师姓名在本地存储的数据中查找评分 并插入到tr的第二个td元素后面
             //teacherNames是一个数组 有可能有多个老师 需要放到一个td里面
             let scoreHTML = '';
             teacherNames.forEach((teacherName) => {
                 //如果老师名字在本地存储的数据中
-                let res = scoreData.teachers.find((teacher) => teacher.name == teacherName);
+                //先按姓名找；同名多人时按开课学院筛，学院也对不上时取热度最高的那位
+                let candidates = scoreData.teachers.filter((teacher) => teacher.name == teacherName);
+                let res = candidates.length === 1 ? candidates[0] : null;
+                if (!res && candidates.length > 1) {
+                    if (collegeId !== null) res = candidates.find((t) => String(t.xy) === String(collegeId));
+                    if (!res) res = candidates.slice().sort((a, b) => Number(b.hot || 0) - Number(a.hot || 0))[0];
+                }
                 if (res && res.rate) {
                     //如果有评分
                     //根据评分高低设置颜色 满分十分 但是rate是字符串 
 
                     //如果评分大于8.5 设置为红色
                     if (parseFloat(res.rate) > 8.5) {
-                        scoreHTML += '<a style="color:red;" href=' + globalConfig.chaLaoShiUrl + '/t/' + res.id + ' target="_blank" >' + res.rate + '</a><br>';
+                        scoreHTML += '<a style="color:red;" href=' + teacherPageUrl(res.id) + ' target="_blank" >' + res.rate + '</a><br>';
                     }
                     //如果评分小于2 设置为紫色
                     else if (parseFloat(res.rate) < 2) {
-                        scoreHTML += '<a style="color:#4340ff;" href=' + globalConfig.chaLaoShiUrl + '/t/' + res.id + ' target="_blank" >' + res.rate + '</a><br>';
+                        scoreHTML += '<a style="color:#4340ff;" href=' + teacherPageUrl(res.id) + ' target="_blank" >' + res.rate + '</a><br>';
                     }
                     // 正常情况黑色
                     else {
-                        scoreHTML += '<a style="color:black;" href=' + globalConfig.chaLaoShiUrl + '/t/' + res.id + ' target="_blank" >' + res.rate + '</a><br>';
+                        scoreHTML += '<a style="color:black;" href=' + teacherPageUrl(res.id) + ' target="_blank" >' + res.rate + '</a><br>';
                     }
 
                     // scoreHTML += `<a style={color:} href=https://chalaoshi.click/t/${res.id}>` + res.rate + '</a> <br>';
