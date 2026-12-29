@@ -1,12 +1,11 @@
-// Lazuli GPA 独立模块：只读查表 + 插 DOM，绝不修改原插件的 loadScoreData / data-score / 在线同步
+// Lazuli GPA 独立模块：内置查表秒开 + 从查老师镜像自动增量更新，不碰原评分注入流程
 let gpaLookup = null;
 let gpaConfig = null;
-let gpaStatus = '未载入';
-
-const GPA_REMOTE_VERSION = 'https://cdn.jsdelivr.net/gh/yoyococo1234/Lazuli@feat/gpa-columns/gpa_version.json';
-const GPA_REMOTE_LOOKUP = 'https://cdn.jsdelivr.net/gh/yoyococo1234/Lazuli@feat/gpa-columns/gpa_lookup.json.gz';
-const GPA_BUILTIN_VERSION = '2026-12-30';
-const GPA_UPDATE_INTERVAL = 1000 * 60 * 60 * 24; // 24 小时最多检查一次
+const GPA_API = 'https://chalaoshi.xhuya.cn/api/v2';
+const GPA_SYNC_INTERVAL = 1000 * 60 * 60 * 24 * 7; // 与老师评分一致：7 天
+const GPA_TEACHER_CHUNK = 800;   // 每次打开选课页最多增量拉取 800 位老师，断点续传
+const GPA_CONCURRENCY = 4;       // 小并发，避免触发镜像限流
+const GPA_REQ_GAP = 150;         // 请求间隔 ms
 
 function gpaLookupUrl() {
     try {
@@ -35,77 +34,193 @@ function gpaBytesToB64(bytes) {
 
 async function gpaDecodeGz(buf) {
     const ds = new DecompressionStream('gzip');
-    const text = await new Response(new Blob([buf]).stream().pipeThrough(ds)).text();
-    return JSON.parse(text);
+    return JSON.parse(await new Response(new Blob([buf]).stream().pipeThrough(ds)).text());
 }
 
-// 后台静默更新：先读几十字节版本文件；仅当远端日期更新时才下载 gzip 查表并缓存
-// 下载失败/超时一律静默保留内置表；缓存以 gzip base64 存储，仅约 1.53 MB 配额
-function gpaCheckRemoteUpdate(force) {
-    try {
-        const now = Date.now();
-        chrome.storage.local.get(['gpaVersion', 'gpaLastCheck'], (res) => {
-            const lastCheck = Number(res && res.gpaLastCheck) || 0;
-            if (!force && now - lastCheck < GPA_UPDATE_INTERVAL) return;
-            chrome.storage.local.set({ gpaLastCheck: now });
-
-            const c1 = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            const t1 = c1 ? setTimeout(() => c1.abort(), 8000) : null;
-            const stop1 = () => { if (t1) clearTimeout(t1); };
-
-            fetch(GPA_REMOTE_VERSION, { cache: 'no-store', signal: c1 && c1.signal })
-                .then(r => { if (!r.ok) throw new Error('version HTTP ' + r.status); return r.json(); })
-                .then(v => {
-                    stop1();
-                    const remote = String(v && v.updatedAt || '');
-                    if (!remote || remote <= GPA_BUILTIN_VERSION) return;
-                    if (remote === (res && res.gpaVersion)) return;
-                    const c2 = typeof AbortController !== 'undefined' ? new AbortController() : null;
-                    const t2 = c2 ? setTimeout(() => c2.abort(), 20000) : null;
-                    fetch(GPA_REMOTE_LOOKUP, { cache: 'no-store', signal: c2 && c2.signal })
-                        .then(r => { if (!r.ok) throw new Error('lookup HTTP ' + r.status); return r.arrayBuffer(); })
-                        .then(async (buf) => {
-                            const data = await gpaDecodeGz(buf);
-                            if (t2) clearTimeout(t2);
-                            if (!data || !data.codeGpa || Object.keys(data.codeGpa).length < 1000) throw new Error('invalid lookup');
-                            chrome.storage.local.set({ gpaVersion: remote, gpaLookupCacheGz: gpaBytesToB64(new Uint8Array(buf)) }, () => {
-                                console.info('[lazuli-gpa] 远端均绩表已更新至', remote);
-                            });
-                        })
-                        .catch(e => { if (t2) clearTimeout(t2); console.warn('[lazuli-gpa] remote lookup failed', e); });
-                })
-                .catch(e => { stop1(); console.warn('[lazuli-gpa] version check failed', e); });
-        });
-    } catch (e) {}
+async function gpaEncodeGz(obj) {
+    const raw = new TextEncoder().encode(JSON.stringify(obj));
+    const ds = new CompressionStream('gzip');
+    const buf = await new Response(new Blob([raw]).stream().pipeThrough(ds)).arrayBuffer();
+    return gpaBytesToB64(new Uint8Array(buf));
 }
 
-// 优先用 gzip 缓存的新版查表，否则读包内 gzip；无论如何先触发后台版本检查
-function loadGpaLookup(done) {
-    if (gpaLookup) { done && done(); return; }
-    gpaStatus = '载入中';
-    const repaint = () => {};
-    const apply = (data) => { gpaLookup = data; gpaStatus = '已载入'; repaint(); done && done(); };
-    const fail = (e) => { gpaStatus = '失败:' + String(e && e.message || e).slice(0, 40); repaint(); console.warn('[lazuli-gpa] load failed', e); };
-    const loadBuiltin = () => {
-        fetch(gpaLookupUrl()).then(r => {
-            if (!r.ok) throw new Error('gpa lookup HTTP ' + r.status);
-            return r.arrayBuffer();
-        }).then(gpaDecodeGz).then(apply).catch(fail);
-    };
-    chrome.storage.local.get('gpaLookupCacheGz', (res) => {
-        const b64 = res && res.gpaLookupCacheGz;
-        if (b64) {
-            gpaDecodeGz(gpaB64ToBytes(b64)).then(apply).catch(loadBuiltin);
-        } else {
-            loadBuiltin();
-        }
-        gpaCheckRemoteUpdate(false);
-    });
+function gpaStorageGet(keys) {
+    return new Promise((resolve) => chrome.storage.local.get(keys, resolve));
+}
+function gpaStorageSet(obj) {
+    return new Promise((resolve) => chrome.storage.local.set(obj, resolve));
 }
 
 function gpaNormName(s) {
     if (!s) return '';
     return String(s).normalize('NFKC').replace(/[\s（）()\[\]【】·・\-—–]+/g, '').toLowerCase();
+}
+
+// ---------- 与离线 build_lookup.py 一致的查表构造 ----------
+function gpaBuildCourseTables(courses) {
+    const codeMap = new Map();
+    const nameMap = {};
+    for (const c of courses) {
+        const cid = String(c.id);
+        if (!c.name || c.avgGpa == null || c.avgGpa === 'N/A') continue;
+        const rec = { cid, name: c.name, mainCode: c.code || '', avgGpa: c.avgGpa };
+        nameMap[gpaNormName(c.name)] = { name: c.name, avgGpa: c.avgGpa, cid };
+        const aliases = new Set([...(c.codes || []), c.code, c.oldCode].filter(Boolean));
+        for (const code of aliases) {
+            if (!codeMap.has(code)) codeMap.set(code, new Map());
+            codeMap.get(code).set(cid, rec);
+        }
+    }
+    const codeGpa = {};
+    for (const [code, uniq] of codeMap) {
+        if (uniq.size === 1) {
+            codeGpa[code] = uniq.values().next().value;
+        } else {
+            const exact = Array.from(uniq.values()).filter(r => r.mainCode === code);
+            if (exact.length === 1) {
+                codeGpa[code] = exact[0];
+            } else {
+                codeGpa[code] = { ambiguous: true, choices: Array.from(uniq.values()) };
+            }
+        }
+    }
+    return { codeGpa, headingGpa: nameMap };
+}
+
+function gpaBuildTeacherMap(detail) {
+    const m = {};
+    for (const c of (detail.courses || [])) {
+        const gpa = c.gpa;
+        if (!gpa || gpa === 'N/A') continue;
+        m[gpaNormName(c.name)] = gpa;
+        if (c.code) m[c.code] = gpa;
+    }
+    return m;
+}
+
+async function gpaFetchJson(url, retries = 3) {
+    for (let attempt = 0; attempt < retries; attempt++) {
+        try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 15000);
+            const r = await fetch(url, { signal: ctrl.signal });
+            clearTimeout(timer);
+            if (r.status === 429) throw new Error('rate limited');
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return await r.json();
+        } catch (e) {
+            if (attempt === retries - 1) throw e;
+            await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+        }
+    }
+}
+
+// ---------- 自动增量同步：与老师评分同样的 7 天过期检查，断点续传，绝不阻塞页面 ----------
+let gpaSyncing = false;
+async function gpaAutoSync() {
+    if (gpaSyncing) return;
+    gpaSyncing = true;
+    try {
+        const st = await gpaStorageGet(['gpaSyncTime', 'gpaCoursesSyncTime', 'gpaSyncCursor', 'gpaCoursesCacheGz', 'gpaTeacherOverlayGz', 'config']);
+        const cfg = st.config || {};
+        if (cfg.scoreDataUpdateMethod === 'manual') return;
+        const now = Date.now();
+        const last = Number(st.gpaSyncTime) || 0;
+        const lastCourses = Number(st.gpaCoursesSyncTime) || 0;
+        const coursesDue = !st.gpaCoursesCacheGz || now - lastCourses >= GPA_SYNC_INTERVAL;
+        if (last && !coursesDue && now - last < GPA_SYNC_INTERVAL) return;
+
+        // 阶段 1：课程均绩（89 页 × 60，约 30 秒）
+        if (coursesDue) {
+            const courses = [];
+            for (let offset = 0; offset < 6000; offset += 60) {
+                const page = await gpaFetchJson(`${GPA_API}/courses?limit=60&offset=${offset}`);
+                const rows = page.courses || [];
+                courses.push(...rows);
+                if (!page.hasMore || rows.length === 0) break;
+                await new Promise(r => setTimeout(r, 250));
+            }
+            if (courses.length > 1000) {
+                const tables = gpaBuildCourseTables(courses);
+                const gz = await gpaEncodeGz(tables);
+                await gpaStorageSet({ gpaCoursesCacheGz: gz, gpaCoursesSyncTime: now });
+                if (gpaLookup) {
+                    gpaLookup.codeGpa = tables.codeGpa;
+                    gpaLookup.headingGpa = tables.headingGpa;
+                }
+            }
+        }
+
+        // 阶段 2：老师×课程均绩（断点续传，每次最多 800 位，约 30 秒）
+        const list = await gpaFetchJson(`${GPA_API}/teachers?limit=100&offset=0`);
+        const total = Number(list.total) || 0;
+        let cursor = Number(st.gpaSyncCursor) || 0;
+        if (total > 0 && cursor < total) {
+            // 拉取本轮要处理的 tid 列表
+            const tids = [];
+            for (let offset = cursor; offset < Math.min(total, cursor + GPA_TEACHER_CHUNK); offset += 100) {
+                const page = await gpaFetchJson(`${GPA_API}/teachers?limit=100&offset=${offset}`);
+                for (const t of (page.teachers || [])) tids.push(String(t.tid));
+                await new Promise(r => setTimeout(r, 200));
+            }
+            const overlay = st.gpaTeacherOverlayGz ? await gpaDecodeGz(gpaB64ToBytes(st.gpaTeacherOverlayGz)) : {};
+            let idx = 0;
+            while (idx < tids.length) {
+                const batch = tids.slice(idx, idx + GPA_CONCURRENCY);
+                await Promise.all(batch.map(async (tid) => {
+                    try {
+                        const detail = await gpaFetchJson(`${GPA_API}/teachers/${tid}`, 2);
+                        const m = gpaBuildTeacherMap(detail);
+                        if (Object.keys(m).length) overlay[tid] = m;
+                    } catch (e) {}
+                }));
+                idx += batch.length;
+                cursor += batch.length;
+                await new Promise(r => setTimeout(r, GPA_REQ_GAP));
+                // 每 100 位保存一次进度
+                if (idx % 100 === 0 || idx >= tids.length) {
+                    try { await gpaStorageSet({ gpaSyncCursor: cursor, gpaTeacherOverlayGz: await gpaEncodeGz(overlay) }); } catch (e) {}
+                }
+            }
+            if (gpaLookup) {
+                gpaLookup.teacherCourse = Object.assign({}, gpaLookup.teacherCourse, overlay);
+            }
+        }
+        if (total > 0 && cursor >= total) {
+            await gpaStorageSet({ gpaSyncTime: now, gpaSyncCursor: 0, gpaTeacherOverlayGz: null });
+        }
+    } catch (e) {
+        console.warn('[lazuli-gpa] 增量同步暂停，下次打开选课页续传', e);
+    } finally {
+        gpaSyncing = false;
+    }
+}
+
+// ---------- 载入：内置 gzip 秒开，叠加已缓存的增量数据 ----------
+function loadGpaLookup(done) {
+    if (gpaLookup) { done && done(); return; }
+    fetch(gpaLookupUrl()).then(r => {
+        if (!r.ok) throw new Error('gpa lookup HTTP ' + r.status);
+        return r.arrayBuffer();
+    }).then(gpaDecodeGz).then(async (data) => {
+        gpaLookup = data; // 先出页面，叠加缓存随后异步完成
+        const st = await gpaStorageGet(['gpaCoursesCacheGz', 'gpaTeacherOverlayGz']);
+        if (st.gpaCoursesCacheGz) {
+            try {
+                const fresh = await gpaDecodeGz(gpaB64ToBytes(st.gpaCoursesCacheGz));
+                data.codeGpa = fresh.codeGpa;
+                data.headingGpa = fresh.headingGpa;
+            } catch (e) {}
+        }
+        if (st.gpaTeacherOverlayGz) {
+            try {
+                const overlay = await gpaDecodeGz(gpaB64ToBytes(st.gpaTeacherOverlayGz));
+                data.teacherCourse = Object.assign({}, data.teacherCourse, overlay);
+            } catch (e) {}
+        }
+        gpaLookup = data;
+        done && done();
+    }).catch(e => console.warn('[lazuli-gpa] load failed', e));
 }
 
 function gpaReadHeading(headingEl) {
@@ -119,7 +234,6 @@ function gpaReadHeading(headingEl) {
     return { code, oldCode, name, normName: gpaNormName(name) };
 }
 
-// 课程均绩：优先双码精确，歧义用蓝条课程名在 choices 中选
 function gpaCourseAvg(info) {
     if (!gpaLookup) return null;
     const entries = [info.code, info.oldCode].filter(Boolean)
@@ -133,7 +247,6 @@ function gpaCourseAvg(info) {
     return byName ? byName.avgGpa : null;
 }
 
-// 老师×课程均绩：按查老师 tid 查离线算好的课程表
 function gpaTeacherAvg(tid, info, courseName) {
     if (!gpaLookup || !tid) return null;
     const m = gpaLookup.teacherCourse[String(tid)];
@@ -141,7 +254,6 @@ function gpaTeacherAvg(tid, info, courseName) {
     return m[gpaNormName(courseName || info.name)] || m[info.code] || null;
 }
 
-// 把顶部蓝条开关渲染出来（挂在 #topButton 所在 .navbar-header，稳定不被 AJAX 冲掉）
 function renderGpaToolbar() {
     const header = document.querySelector('.navbar-header');
     if (!header || header.querySelector('.lazuli-gpa-toolbar')) return;
@@ -150,10 +262,7 @@ function renderGpaToolbar() {
     box.style.cssText = 'display:inline-flex;align-items:center;gap:6px;margin-left:14px;vertical-align:middle;font-size:12px;';
     header.appendChild(box);
     const paint = () => {
-        const states = [
-            ['showCourseGpa', '课程均绩'],
-            ['showTeacherGpa', '老师均绩'],
-        ];
+        const states = [['showCourseGpa', '课程均绩'], ['showTeacherGpa', '老师均绩']];
         box.innerHTML = states.map(([key, label]) => {
             const on = Boolean(gpaConfig && gpaConfig[key]);
             const style = `cursor:pointer;border:1px solid ${on ? '#7ee0a0' : 'rgba(255,255,255,.35)'};border-radius:4px;padding:2px 8px;background:${on ? 'rgba(126,224,160,.22)' : 'transparent'};color:${on ? '#b7f5cf' : '#c8d6e5'};font-size:12px;font-weight:${on ? '600' : '400'};`;
@@ -170,7 +279,6 @@ function renderGpaToolbar() {
                 if (gpaConfig[key]) {
                     if (!gpaLookup) loadGpaLookup(() => applyGpaToPage());
                     else applyGpaToPage();
-                    gpaCheckRemoteUpdate(true);
                 } else {
                     clearGpaFromPage();
                 }
@@ -185,7 +293,6 @@ function clearGpaFromPage() {
     document.querySelectorAll('th.lazuli-gpa-th, td.lazuli-gpa-td').forEach(e => e.remove());
 }
 
-// 只在页面已有评分列旁边插均绩；不触碰 data-score / loadScoreData
 function applyGpaToPage() {
     if (!gpaLookup || !gpaConfig) return;
     document.querySelectorAll('.panel-heading.kc_head').forEach((headingEl) => {
@@ -202,7 +309,6 @@ function applyGpaToPage() {
             badge.textContent = avg != null ? `课程均绩 ${Number(avg).toFixed(2)}` : '课程均绩 N/A';
             badge.style.color = avg != null ? '#1f9140' : '#999';
         }
-        // 老师×课程均绩列：跟随评分列（th 文本 == '评分'）
         const panel = headingEl.closest('.panel');
         if (!panel) return;
         const table = panel.querySelector('table');
@@ -227,7 +333,6 @@ function applyGpaToPage() {
             const rows = table.querySelectorAll('tbody tr');
             rows.forEach((tr) => {
                 if (!tr.id) return;
-                // tbody 首列是隐藏的教学班号，索引与 thead 错位；直接按评分链接定位
                 const tds = Array.from(tr.querySelectorAll('td'));
                 const scoreTd = tds.find(td => td.querySelector('a[href*="/teacher/"]'));
                 if (!scoreTd) return;
@@ -237,11 +342,10 @@ function applyGpaToPage() {
                     gpaTd.className = 'lazuli-gpa-td';
                     scoreTd.after(gpaTd);
                 }
-                // 老师 tid 从评分列链接 href 取 /teacher/<tid>
                 const links = scoreTd.querySelectorAll('a[href*="/teacher/"]');
                 const tids = Array.from(links).map(a => (/teacher\/(\d+)/.exec(a.href) || [])[1]).filter(Boolean);
                 const teacherTd = tds.indexOf(scoreTd) > 0 ? tds[tds.indexOf(scoreTd) - 1] : scoreTd;
-                const teacherNames = Array.from((teacherTd.querySelectorAll('a')))
+                const teacherNames = Array.from(teacherTd.querySelectorAll('a'))
                     .map(a => (a.textContent || '').trim()).filter(Boolean);
                 if (tids.length) {
                     gpaTd.innerHTML = tids.map((tid, i) => {
@@ -259,24 +363,19 @@ function applyGpaToPage() {
     });
 }
 
-// 启动：等原插件就绪后挂工具栏 + 注册轻量轮询（仅在开关打开时生效）
+// 启动：内置表先出页面；后台按 7 天过期检查从查老师镜像增量同步（与评分同一数据源）
 function startGpaModule() {
     const active = () => gpaConfig && (gpaConfig.showCourseGpa || gpaConfig.showTeacherGpa);
     $(document).ready(() => {
-        try {
-            chrome.storage.local.get('config', (res) => {
-                gpaConfig = (res && res.config) || {};
-                gpaStatus = '配置已读';
-                renderGpaToolbar();
-                // 开关全关时零查表开销，但后台仍可静默检查远端新版（24h 节流）
-                gpaCheckRemoteUpdate(false);
-                if (active()) loadGpaLookup(() => applyGpaToPage());
-                setInterval(() => { if (active() && gpaLookup) applyGpaToPage(); }, 600);
-            });
-        } catch (e) {
-            gpaStatus = '配置异常';
+        chrome.storage.local.get('config', (res) => {
+            gpaConfig = (res && res.config) || {};
             renderGpaToolbar();
-        }
+            setTimeout(() => {
+                loadGpaLookup(() => { if (active()) applyGpaToPage(); });
+                gpaAutoSync();
+            }, 0);
+            setInterval(() => { if (active() && gpaLookup) applyGpaToPage(); }, 600);
+        });
     });
 }
 startGpaModule();

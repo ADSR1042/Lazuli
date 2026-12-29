@@ -38,7 +38,7 @@
       "page": "html/options.html"
    },
    "permissions": [ "notifications", "storage" ],
-   "version": "1.1.4.18",
+   "version": "1.1.4.19",
    "web_accessible_resources": [ {
       "matches": [ "http://zdbk.zju.edu.cn/*", "https://zdbk.zju.edu.cn/*" ],
        "resources": [ "data/default.json", "gpa_lookup.json.gz" ]
