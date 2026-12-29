@@ -8,6 +8,8 @@ document.addEventListener('DOMContentLoaded', async function () {
     const manualOptions = document.getElementById('manualOptions');
     const dataSourceInput = document.getElementById('scoreDateUrl');
     const teacherWebsiteInput = document.getElementById('chaLaoShiUrl');
+    const showCourseGpaInput = document.getElementById('showCourseGpa');
+    const showTeacherGpaInput = document.getElementById('showTeacherGpa');
     const saveGeneralButton = document.getElementById('saveSettingsGeneral');
     const saveScoreDataButton = document.getElementById('saveSettingsScoreData');
     const scoreDataExpirationTimeInput = document.getElementById('scoreDataExpirationTime');
@@ -27,6 +29,8 @@ document.addEventListener('DOMContentLoaded', async function () {
     //加载配置
     const config = await loadConfig();
     teacherWebsiteInput.value = config.chaLaoShiUrl;
+    showCourseGpaInput.checked = Boolean(config.showCourseGpa);
+    showTeacherGpaInput.checked = Boolean(config.showTeacherGpa);
     dataSourceInput.value = config.scoreDateUrl;
     switch (config.scoreDataExpirationTime) {
         case 1000 * 60 * 60 * 24 * 7:
@@ -138,6 +142,8 @@ document.addEventListener('DOMContentLoaded', async function () {
 
 async function saveConfigGeneral() {
     const teacherWebsiteInput = document.getElementById('chaLaoShiUrl');
+    const showCourseGpaInput = document.getElementById('showCourseGpa');
+    const showTeacherGpaInput = document.getElementById('showTeacherGpa');
     const saveFeedback = document.getElementById('saveSettingsGeneralFeedback');
     //校验URL是否合法
     if (!validateURL(teacherWebsiteInput.value)) {
@@ -150,6 +156,8 @@ async function saveConfigGeneral() {
     }
     let config = await loadConfig();
     config.chaLaoShiUrl = teacherWebsiteInput.value;
+    config.showCourseGpa = showCourseGpaInput.checked;
+    config.showTeacherGpa = showTeacherGpaInput.checked;
     console.log("新保存的的", config);
     await saveExtensionStorage('config', config);
     saveFeedback.classList.remove('d-none');

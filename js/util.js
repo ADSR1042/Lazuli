@@ -1,9 +1,11 @@
 const defaultConfig = {
     enableDataExpirationReminders: true,
     scoreDataExpirationTime: 1000 * 60 * 60 * 24 * 7, //7天
-    scoreDateUrl: 'https://cha-lao-shi.2467656.xyz/',
+    scoreDateUrl: 'https://chalaoshi.xhuya.cn/api/v2/teachers',
     scoreDataUpdateMethod: 'online',
-    chaLaoShiUrl: 'https://chalaoshi.click',
+    chaLaoShiUrl: 'https://chalaoshi.xhuya.cn',
+    showCourseGpa: false,
+    showTeacherGpa: false,
 };
 
 
@@ -33,6 +35,15 @@ async function loadConfig() {
             config[key] = defaultConfig[key];
             configValid = false;
         }
+    }
+    // 旧版本默认的查老师链接域名已无法访问，迁移到可用的镜像站
+    if (config.chaLaoShiUrl === 'https://chalaoshi.click') {
+        config.chaLaoShiUrl = defaultConfig.chaLaoShiUrl;
+        configValid = false;
+    }
+    if (config.scoreDateUrl === 'https://cha-lao-shi.2467656.xyz/') {
+        config.scoreDateUrl = defaultConfig.scoreDateUrl;
+        configValid = false;
     }
     if (!configValid) {
         await saveExtensionStorage('config', config);
@@ -100,6 +111,10 @@ function checkScoreData(data) {
 
 async function fetchScoreData(url) {
     try {
+        // 查老师 Pro 镜像：分页限速拉取，并转成插件原有的 colleges/teachers 格式
+        if (url.includes('chalaoshi.xhuya.cn/api/v2/teachers')) {
+            return await fetchMirrorScoreData(url);
+        }
         const response = await fetch(url, {
             method: 'GET',
         });
@@ -111,6 +126,63 @@ async function fetchScoreData(url) {
     } catch (error) {
         console.error('Error fetching score data:', error);
         return null;
+    }
+}
+
+async function fetchMirrorScoreData(url) {
+    const base = url.split('?')[0];
+    const limit = 100;
+    const delay = 350;
+    // 断点续传：读取上一次未完成的中间结果
+    let partial = await loadExtensionStorage('mirror-sync-partial');
+    let colleges = partial && Array.isArray(partial.colleges) ? partial.colleges : [];
+    let teachers = partial && Array.isArray(partial.teachers) ? partial.teachers : [];
+    let collegeIds = new Map(colleges.map((c) => [c.name, c.id]));
+    let offset = partial && Number.isFinite(Number(partial.offset)) ? Number(partial.offset) : 0;
+    while (true) {
+        let page = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+                const response = await fetch(`${base}?limit=${limit}&offset=${offset}`, { method: 'GET' });
+                if (response.status === 429) throw new Error('rate limited');
+                if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+                page = await response.json();
+                break;
+            } catch (e) {
+                console.warn('镜像分页获取失败，稍后重试', offset, e);
+                await new Promise((r) => setTimeout(r, 3000 * (attempt + 1)));
+            }
+        }
+        if (!page) {
+            // 保存进度，下次打开选课页时从当前 offset 继续
+            await saveExtensionStorage('mirror-sync-partial', { colleges, teachers, offset });
+            return null;
+        }
+        const rows = page.teachers || [];
+        for (const t of rows) {
+            const college = t.college || '';
+            if (college && !collegeIds.has(college)) {
+                collegeIds.set(college, colleges.length + 1);
+                colleges.push({ id: colleges.length + 1, name: college });
+            }
+            const py = t.namePinyin || '';
+            teachers.push({
+                id: Number(t.tid),
+                name: t.name,
+                py,
+                sx: '',
+                xy: collegeIds.get(college) || 0,
+                hot: Number(t.ratingCount || 0),
+                rate: (t.score && t.score !== 'N/A') ? String(t.score) : 'N/A',
+            });
+        }
+        offset += limit;
+        if (!page.hasMore || rows.length === 0) {
+            await saveExtensionStorage('mirror-sync-partial', null);
+            return { colleges, teachers };
+        }
+        // 每页间隔 350ms，避免触发镜像限流
+        await new Promise((r) => setTimeout(r, delay));
     }
 }
 
