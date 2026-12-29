@@ -11,6 +11,69 @@ function gpaLookupUrl() {
     return 'gpa_lookup.json';
 }
 
+const GPA_REMOTE_VERSION = 'https://cdn.jsdelivr.net/gh/yoyococo1234/Lazuli@feat/gpa-columns/gpa_version.json';
+const GPA_REMOTE_LOOKUP = 'https://cdn.jsdelivr.net/gh/yoyococo1234/Lazuli@feat/gpa-columns/gpa_lookup.json';
+const GPA_BUILTIN_VERSION = '2026-12-29';
+const GPA_UPDATE_INTERVAL = 1000 * 60 * 60 * 24; // 24 小时最多检查一次
+
+// 后台静默更新：若内置表已不旧于远端版本则不下载；下载失败/超时一律保留内置表
+function gpaCheckRemoteUpdate(force) {
+    try {
+        const now = Date.now();
+        chrome.storage.local.get(['gpaVersion', 'gpaLastCheck'], (res) => {
+            const lastCheck = Number(res && res.gpaLastCheck) || 0;
+            if (!force && now - lastCheck < GPA_UPDATE_INTERVAL) return;
+            chrome.storage.local.set({ gpaLastCheck: now });
+
+            const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+            const finish = () => { if (timer) clearTimeout(timer); };
+
+            fetch(GPA_REMOTE_VERSION, { cache: 'no-store', signal: controller && controller.signal })
+                .then(r => { if (!r.ok) throw new Error('version HTTP ' + r.status); return r.json(); })
+                .then(v => {
+                    finish();
+                    const remote = String(v && v.updatedAt || '');
+                    if (!remote || remote <= GPA_BUILTIN_VERSION) return;
+                    if (remote === (res && res.gpaVersion)) return;
+                    const c2 = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                    const t2 = c2 ? setTimeout(() => c2.abort(), 20000) : null;
+                    fetch(GPA_REMOTE_LOOKUP, { cache: 'no-store', signal: c2 && c2.signal })
+                        .then(r => { if (!r.ok) throw new Error('lookup HTTP ' + r.status); return r.json(); })
+                        .then(data => {
+                            if (t2) clearTimeout(t2);
+                            if (!data || !data.codeGpa || Object.keys(data.codeGpa).length < 1000) throw new Error('invalid lookup');
+                            chrome.storage.local.set({ gpaVersion: remote, gpaLookupCache: data }, () => {
+                                console.info('[lazuli-gpa] 远端均绩表已更新至', remote);
+                            });
+                        })
+                        .catch(e => { if (t2) clearTimeout(t2); console.warn('[lazuli-gpa] remote lookup failed', e); });
+                })
+                .catch(e => { finish(); console.warn('[lazuli-gpa] version check failed', e); });
+        });
+    } catch (e) {}
+}
+
+// 优先用缓存的新版查表，否则内置表；无论如何先出页面，再触发后台更新
+function loadGpaLookup(done) {
+    if (gpaLookup) { done && done(); return; }
+    gpaStatus = '载入中';
+    const repaint = () => {};
+    const apply = (data) => { gpaLookup = data; gpaStatus = '已载入'; repaint(); done && done(); };
+    chrome.storage.local.get('gpaLookupCache', (res) => {
+        if (res && res.gpaLookupCache && res.gpaLookupCache.codeGpa) {
+            apply(res.gpaLookupCache);
+        } else {
+            fetch(gpaLookupUrl()).then(r => {
+                if (!r.ok) throw new Error('gpa lookup HTTP ' + r.status);
+                return r.json();
+            }).then(apply)
+              .catch(e => { gpaStatus = '失败:' + String(e && e.message || e).slice(0, 40); repaint(); console.warn('[lazuli-gpa] load failed', e); });
+        }
+        gpaCheckRemoteUpdate(false);
+    });
+}
+
 function gpaNormName(s) {
     if (!s) return '';
     return String(s).normalize('NFKC').replace(/[\s（）()\[\]【】·・\-—–]+/g, '').toLowerCase();
@@ -78,6 +141,7 @@ function renderGpaToolbar() {
                 if (gpaConfig[key]) {
                     if (!gpaLookup) loadGpaLookup(() => applyGpaToPage());
                     else applyGpaToPage();
+                    gpaCheckRemoteUpdate(true);
                 } else {
                     clearGpaFromPage();
                 }
@@ -189,6 +253,8 @@ function startGpaModule() {
                 gpaConfig = (res && res.config) || {};
                 gpaStatus = '配置已读';
                 renderGpaToolbar();
+                // 开关全关时零查表开销，但后台仍可静默检查远端新版（24h 节流）
+                gpaCheckRemoteUpdate(false);
                 if (active()) loadGpaLookup(() => applyGpaToPage());
                 setInterval(() => { if (active() && gpaLookup) applyGpaToPage(); }, 600);
             });
