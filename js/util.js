@@ -6,7 +6,6 @@ const defaultConfig = {
     chaLaoShiUrl: 'https://chalaoshi.xhuya.cn',
     showCourseGpa: false,
     showTeacherGpa: false,
-    gpaDataUrl: 'https://github.com/yoyococo1234/Lazuli/releases/download/gpa-data-20261229/gpa_data.json.gz',
 };
 
 
@@ -44,16 +43,6 @@ async function loadConfig() {
     }
     if (config.scoreDateUrl === 'https://cha-lao-shi.2467656.xyz/') {
         config.scoreDateUrl = defaultConfig.scoreDateUrl;
-        configValid = false;
-    }
-    for (const key of ['showCourseGpa', 'showTeacherGpa']) {
-        if (typeof config[key] !== 'boolean') {
-            config[key] = defaultConfig[key];
-            configValid = false;
-        }
-    }
-    if (typeof config.gpaDataUrl !== 'string') {
-        config.gpaDataUrl = defaultConfig.gpaDataUrl;
         configValid = false;
     }
     if (!configValid) {
@@ -190,96 +179,8 @@ async function fetchMirrorScoreData(url) {
         offset += limit;
         if (!page.hasMore || rows.length === 0) {
             await saveExtensionStorage('mirror-sync-partial', null);
-    return { colleges, teachers };
-}
-
-// ---------- GPA dataset (course avgGpa + teacher-by-course gpa) ----------
-function gpaNorm(s) {
-    if (!s) return '';
-    return String(s).normalize('NFKC').replace(/[\s（）()\[\]【】·・\-—–]+/g, '').toLowerCase();
-}
-
-function parseXskcdm(xskcdm, kcdm) {
-    const s = String(xskcdm || '');
-    const m = /^\s*([A-Za-z0-9]+)\s*[（(]([A-Za-z0-9]+)\s*[）)]/.exec(s);
-    if (m) return [...new Set([m[1], m[2]])];
-    const only = s.replace(/[（(].*$/, '').trim();
-    return [...new Set([kcdm, only].filter(Boolean).map(String))];
-}
-
-// gpaData: { courses, codeIndex, nameIndex, teacherGpa }
-// row: { kcdm, xskcdm, kcmc, college?, credits? }
-// 返回 { course, avgGpa, confidence, reason }
-function matchCourseGpa(gpaData, row) {
-    if (!gpaData || !gpaData.courses) return null;
-    const codes = parseXskcdm(row.xskcdm, row.kcdm);
-    const name = gpaNorm(row.kcmc);
-    const college = gpaNorm(row.college);
-    const credits = row.credits;
-    const sets = codes.map(c => new Set(gpaData.codeIndex?.[c] || []));
-    const inter = sets.length > 1 && sets.every(s => s.size)
-        ? [...sets[0]].filter(id => sets.every(s => s.has(id))) : [];
-    const union = [...new Set(sets.flatMap(s => [...s]))];
-    let cand = null, conf = 'none', reason = 'no_candidate';
-    if (inter.length === 1) {
-        cand = inter[0]; conf = 'high'; reason = 'dual_code_intersection';
-    } else {
-        const scores = new Map();
-        const add = (id, sc) => scores.set(id, (scores.get(id) || 0) + sc);
-        for (const id of union) {
-            const c = gpaData.courses[id];
-            if (!c) continue;
-            let sc = 0;
-            if (gpaNorm(c.name) === name) sc += 10;
-            if (college && gpaNorm(c.college) === college) sc += 4;
-            if (credits != null && c.credits != null) {
-                try { sc += Math.abs(Number(credits) - Number(c.credits)) < 0.01 ? 3 : -5; } catch (e) {}
-            }
-            if (sc > 0) add(id, sc);
+            return { colleges, teachers };
         }
-        for (const id of (gpaData.nameIndex?.[name] || [])) add(id, 10);
-        const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1]);
-        if (ranked.length) {
-            const top = ranked[0], second = ranked[1] ? ranked[1][1] : 0;
-            if (top[1] >= 10 && top[1] - second >= 4) {
-                cand = top[0]; conf = 'medium'; reason = 'scored';
-            } else { reason = 'ambiguous'; }
-        }
-    }
-    const course = cand ? gpaData.courses[cand] : null;
-    return { course, avgGpa: course ? course.avgGpa : null, confidence: conf, reason };
-}
-
-// 老师×课程均绩：按老师 tid 的 courses 表，匹配课程实体别名或课程名
-function matchTeacherCourseGpa(gpaData, tid, course) {
-    if (!gpaData || !course || !tid) return null;
-    const list = gpaData.teacherGpa?.[String(tid)];
-    if (!Array.isArray(list)) return null;
-    const aliases = new Set([...(course.codes || []), course.code, course.oldCode].filter(Boolean));
-    for (const tc of list) {
-        if (aliases.has(tc.code) || gpaNorm(tc.name) === gpaNorm(course.name)) return tc;
-    }
-    return null;
-}
-
-async function fetchGpaData(url) {
-    try {
-        const response = await fetch(url, { method: 'GET' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        let data;
-        if (/\.gz(\?|$)/i.test(url) && typeof DecompressionStream === 'function') {
-            const stream = response.body.pipeThrough(new DecompressionStream('gzip'));
-            data = await new Response(stream).json();
-        } else {
-            data = await response.json();
-        }
-        if (!data || !data.courses || !data.codeIndex || !data.teacherGpa) return null;
-        return data;
-    } catch (e) {
-        console.warn('[lazuli] gpa data fetch failed', e);
-        return null;
-    }
-}
         // 每页间隔 350ms，避免触发镜像限流
         await new Promise((r) => setTimeout(r, delay));
     }

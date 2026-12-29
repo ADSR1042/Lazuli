@@ -15,7 +15,7 @@
         "http://zdbk.zju.edu.cn/jwglxt/*",
         "https://zdbk.zju.edu.cn/jwglxt/*"
       ],
-      "js": ["lib/js/jquery.min.js", "js/util.js","js/content-script.js"],
+      "js": ["lib/js/jquery.min.js", "js/util.js","js/content-script.js", "js/gpa_module.js"],
       "css": ["lib/css/inject.css"],
       "run_at": "document_end"
     }
@@ -42,7 +42,7 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["data/default.json"],
+      "resources": ["data/default.json", "gpa_lookup.json"],
       "matches": [
         "http://zdbk.zju.edu.cn/*",
         "https://zdbk.zju.edu.cn/*"
