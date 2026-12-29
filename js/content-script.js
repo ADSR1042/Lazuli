@@ -1,5 +1,6 @@
 let globalConfig = null;
 let scoreData = null;
+let gpaData = null;
 
 // 查老师 Pro 镜像的教师页是 /teacher/<id>，原站是 /t/<id>
 function teacherPageUrl(id) {
@@ -20,6 +21,21 @@ $(document).ready(async function () {
     globalConfig = await loadConfig();
 
     scoreData = await loadExtensionStorage('search-data');
+
+    // 均绩数据按需加载（默认关闭，设置页可开启）
+    if (globalConfig.showCourseGpa || globalConfig.showTeacherGpa) {
+        gpaData = await loadExtensionStorage('gpa-data');
+        const gpaTime = Number(await loadExtensionStorage('gpa-last-update') || 0);
+        const gpaUrl = globalConfig.gpaDataUrl;
+        if (gpaUrl && validateURL(gpaUrl) && (!gpaData || Date.now() - gpaTime > (globalConfig.scoreDataExpirationTime || 604800000))) {
+            const fresh = await fetchGpaData(gpaUrl);
+            if (fresh) {
+                gpaData = fresh;
+                await saveExtensionStorage('gpa-data', fresh);
+                await saveExtensionStorage('gpa-last-update', Date.now());
+            }
+        }
+    }
 
     if (window.location.href.includes('http://zdbk.zju.edu.cn/jwglxt/xsxk') || window.location.href.includes('https://zdbk.zju.edu.cn/jwglxt/xsxk')) {
 
@@ -224,6 +240,32 @@ async function loadScoreData(element, time = 0) {
     // 对当前table元素下子元素进行处理
     //table下thead的tr元素下面的第一个th元素后面插入一个th
     $(table).find('thead').children('tr').children('th').eq(0).after('<th width="5%" >评分</th>');
+    if (globalConfig.showTeacherGpa && gpaData) {
+        $(table).find('thead').children('tr').children('th').eq(1).after('<th width="6%" >均绩</th>');
+    }
+
+    // 课程标题蓝条：显示全校课程均绩（一门课一个值，不重复占教学班列）
+    let heading = $(element).closest('.panel').find('.panel-heading');
+    if (globalConfig.showCourseGpa && gpaData && heading.length && !heading.find('.lazuli-course-gpa').length) {
+        try {
+            const hText = (heading.text() || '').replace(/\s+/g, ' ');
+            const codeMatch = /([A-Z]{2,}\d+[A-Z0-9]*|(?:\d{6,8}))/.exec(hText);
+            const code = codeMatch ? codeMatch[1] : '';
+            const collegeMatch = /开课学院[：:]\s*([^\s]+)/.exec(hText);
+            const creditMatch = /([0-9]+\.[0-9])\s*学分/.exec(hText);
+            const nameMatch = /课程类别[：:]/.test(hText)
+                ? (hText.split(/[（(]/)[1] || '').split(/[）)]/)[0] : '';
+            const gpaRes = matchCourseGpa(gpaData, {
+                kcdm: code, xskcdm: code, kcmc: nameMatch,
+                college: collegeMatch ? collegeMatch[1] : '',
+                credits: creditMatch ? creditMatch[1] : null,
+            });
+            const badge = gpaRes && gpaRes.avgGpa != null
+                ? `<span class="lazuli-course-gpa" style="margin-left:10px;font-size:12px;font-weight:600;color:#1f9140;">课程均绩 ${Number(gpaRes.avgGpa).toFixed(2)}</span>`
+                : '<span class="lazuli-course-gpa" style="margin-left:10px;font-size:12px;color:#999;">课程均绩 N/A</span>';
+            heading.find('.panel-title').append(badge);
+        } catch (e) { console.warn('[lazuli] course gpa render failed', e); }
+    }
 
 
     //遍历每一个tr元素
@@ -293,6 +335,34 @@ async function loadScoreData(element, time = 0) {
                 $(element).children('td').eq(1).after('<td>' + scoreHTML + '</td>');
             }
 
+            // 老师×课程均绩列（按行内老师逐个匹配，与评分列一一对应）
+            if (globalConfig.showTeacherGpa && gpaData) {
+                const hideCode = $(element).children('td').eq(0).text().trim();
+                const courseCodeMatch = /\(([A-Z]{2,}\d+[A-Z0-9]*)\)/.exec(hideCode);
+                const courseCode = courseCodeMatch ? courseCodeMatch[1] : '';
+                const headingText = $(element).closest('.panel').find('.panel-heading').text() || '';
+                const hName = (headingText.match(/<a[^>]*>([^<]+)<\/a>/) || [])[1]
+                    || (headingText.split(/[（(]/)[1] || '').split(/[）)]/)[0] || '';
+                const collegeMatch = /开课学院[：:]\s*([^\s]+)/.exec(headingText);
+                const creditMatch = /([0-9]+\.[0-9])\s*学分/.exec(headingText);
+                const gpaRes = matchCourseGpa(gpaData, {
+                    kcdm: courseCode, xskcdm: courseCode, kcmc: hName,
+                    college: collegeMatch ? collegeMatch[1] : '',
+                    credits: creditMatch ? creditMatch[1] : null,
+                });
+                const teacherGpaHTML = teacherNames.map((teacherName) => {
+                    const candidates = scoreData.teachers.filter((t) => t.name == teacherName);
+                    let res = candidates.length === 1 ? candidates[0] : null;
+                    if (!res && candidates.length > 1 && collegeId !== null) {
+                        res = candidates.find((t) => String(t.xy) === String(collegeId));
+                    }
+                    if (!res) return 'N/A<br>';
+                    const tc = matchTeacherCourseGpa(gpaData, res.id, gpaRes && gpaRes.course);
+                    return (tc && tc.gpa && tc.gpa !== 'N/A') ? `${tc.gpa}<br>` : 'N/A<br>';
+                }).join('');
+                $(element).children('td').eq(2).after('<td>' + teacherGpaHTML + '</td>');
+            }
+
             //计算选课难度
             //获取倒数第六个td元素的html
             let difficultyHTML = $(element).children('td').eq(-6).html();
@@ -351,6 +421,5 @@ async function loadScoreData(element, time = 0) {
     //给table添加data属性 标志已经处理
     $(table).attr('data-score', 'true');
 }
-
 
 

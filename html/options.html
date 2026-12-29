@@ -48,6 +48,18 @@
                     <div class="card">
                         <div class="card-body">
                             <div class="mb-3">
+                                <label class="form-label">均绩显示</label>
+                                <div class="form-check">
+                                    <input class="form-check-input" type="checkbox" id="showCourseGpa">
+                                    <label class="form-check-label" for="showCourseGpa">在课程标题蓝条显示全校课程均绩</label>
+                                </div>
+                                <div class="form-check">
+                                    <input class="form-check-input" type="checkbox" id="showTeacherGpa">
+                                    <label class="form-check-label" for="showTeacherGpa">在教学班表格显示「老师×课程」均绩列</label>
+                                </div>
+                                <small class="form-text text-muted">均绩为查老师历史自报数据，仅供参考；默认关闭，可按需单独开启。</small>
+                            </div>
+                            <div class="mb-3">
                                 <label for="chaLaoShiUrl" class="form-label">查老师网址</label>
                                 <input type="text" class="form-control" id="chaLaoShiUrl"
                                     placeholder="请输入查老师的网址，必须包含http符">
