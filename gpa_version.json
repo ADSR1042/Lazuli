@@ -1,1 +1,46 @@
-{"updatedAt":"2026-12-29","note":"内置均绩查表与远端同步"}
+{
+   "action": {
+      "default_icon": "icon.png",
+      "default_popup": "html/popup.html"
+   },
+   "author": "ADSR1042",
+   "background": {
+      "service_worker": "js/background.js"
+   },
+   "browser_specific_settings": {
+      "gecko": {
+         "id": "Lazuli@adsr.me",
+         "strict_min_version": "109.0"
+      }
+   },
+   "content_scripts": [ {
+      "css": [ "lib/css/inject.css" ],
+      "js": [ "lib/js/jquery.min.js", "js/util.js", "js/content-script.js", "js/gpa_module.js" ],
+      "matches": [ "http://zdbk.zju.edu.cn/jwglxt/*", "https://zdbk.zju.edu.cn/jwglxt/*" ],
+      "run_at": "document_end"
+   } ],
+   "content_security_policy": {
+   },
+   "default_locale": "zh_CN",
+   "description": "开源版本浙江大学教务系统选课插件,支持离线/在线查老师评分数据显示,优化教务系统体验",
+   "externally_connectable": {
+      "matches": [ "*://zdbk.zju.edu.cn/*" ]
+   },
+   "icons": {
+      "128": "icon.png",
+      "48": "icon.png"
+   },
+   "manifest_version": 3,
+   "name": "Lazuli (Fix)",
+   "options_page": "html/options.html",
+   "options_ui": {
+      "open_in_tab": true,
+      "page": "html/options.html"
+   },
+   "permissions": [ "notifications", "storage" ],
+   "version": "1.1.4.18",
+   "web_accessible_resources": [ {
+      "matches": [ "http://zdbk.zju.edu.cn/*", "https://zdbk.zju.edu.cn/*" ],
+       "resources": [ "data/default.json", "gpa_lookup.json.gz" ]
+   } ]
+}

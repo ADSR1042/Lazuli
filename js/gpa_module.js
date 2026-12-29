@@ -2,21 +2,45 @@
 let gpaLookup = null;
 let gpaConfig = null;
 let gpaStatus = '未载入';
+
+const GPA_REMOTE_VERSION = 'https://cdn.jsdelivr.net/gh/yoyococo1234/Lazuli@feat/gpa-columns/gpa_version.json';
+const GPA_REMOTE_LOOKUP = 'https://cdn.jsdelivr.net/gh/yoyococo1234/Lazuli@feat/gpa-columns/gpa_lookup.json.gz';
+const GPA_BUILTIN_VERSION = '2026-12-30';
+const GPA_UPDATE_INTERVAL = 1000 * 60 * 60 * 24; // 24 小时最多检查一次
+
 function gpaLookupUrl() {
     try {
         if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
-            return chrome.runtime.getURL('gpa_lookup.json');
+            return chrome.runtime.getURL('gpa_lookup.json.gz');
         }
     } catch (e) {}
-    return 'gpa_lookup.json';
+    return 'gpa_lookup.json.gz';
 }
 
-const GPA_REMOTE_VERSION = 'https://cdn.jsdelivr.net/gh/yoyococo1234/Lazuli@feat/gpa-columns/gpa_version.json';
-const GPA_REMOTE_LOOKUP = 'https://cdn.jsdelivr.net/gh/yoyococo1234/Lazuli@feat/gpa-columns/gpa_lookup.json';
-const GPA_BUILTIN_VERSION = '2026-12-29';
-const GPA_UPDATE_INTERVAL = 1000 * 60 * 60 * 24; // 24 小时最多检查一次
+function gpaB64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+}
 
-// 后台静默更新：若内置表已不旧于远端版本则不下载；下载失败/超时一律保留内置表
+function gpaBytesToB64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+}
+
+async function gpaDecodeGz(buf) {
+    const ds = new DecompressionStream('gzip');
+    const text = await new Response(new Blob([buf]).stream().pipeThrough(ds)).text();
+    return JSON.parse(text);
+}
+
+// 后台静默更新：先读几十字节版本文件；仅当远端日期更新时才下载 gzip 查表并缓存
+// 下载失败/超时一律静默保留内置表；缓存以 gzip base64 存储，仅约 1.53 MB 配额
 function gpaCheckRemoteUpdate(force) {
     try {
         const now = Date.now();
@@ -25,50 +49,55 @@ function gpaCheckRemoteUpdate(force) {
             if (!force && now - lastCheck < GPA_UPDATE_INTERVAL) return;
             chrome.storage.local.set({ gpaLastCheck: now });
 
-            const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
-            const finish = () => { if (timer) clearTimeout(timer); };
+            const c1 = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const t1 = c1 ? setTimeout(() => c1.abort(), 8000) : null;
+            const stop1 = () => { if (t1) clearTimeout(t1); };
 
-            fetch(GPA_REMOTE_VERSION, { cache: 'no-store', signal: controller && controller.signal })
+            fetch(GPA_REMOTE_VERSION, { cache: 'no-store', signal: c1 && c1.signal })
                 .then(r => { if (!r.ok) throw new Error('version HTTP ' + r.status); return r.json(); })
                 .then(v => {
-                    finish();
+                    stop1();
                     const remote = String(v && v.updatedAt || '');
                     if (!remote || remote <= GPA_BUILTIN_VERSION) return;
                     if (remote === (res && res.gpaVersion)) return;
                     const c2 = typeof AbortController !== 'undefined' ? new AbortController() : null;
                     const t2 = c2 ? setTimeout(() => c2.abort(), 20000) : null;
                     fetch(GPA_REMOTE_LOOKUP, { cache: 'no-store', signal: c2 && c2.signal })
-                        .then(r => { if (!r.ok) throw new Error('lookup HTTP ' + r.status); return r.json(); })
-                        .then(data => {
+                        .then(r => { if (!r.ok) throw new Error('lookup HTTP ' + r.status); return r.arrayBuffer(); })
+                        .then(async (buf) => {
+                            const data = await gpaDecodeGz(buf);
                             if (t2) clearTimeout(t2);
                             if (!data || !data.codeGpa || Object.keys(data.codeGpa).length < 1000) throw new Error('invalid lookup');
-                            chrome.storage.local.set({ gpaVersion: remote, gpaLookupCache: data }, () => {
+                            chrome.storage.local.set({ gpaVersion: remote, gpaLookupCacheGz: gpaBytesToB64(new Uint8Array(buf)) }, () => {
                                 console.info('[lazuli-gpa] 远端均绩表已更新至', remote);
                             });
                         })
                         .catch(e => { if (t2) clearTimeout(t2); console.warn('[lazuli-gpa] remote lookup failed', e); });
                 })
-                .catch(e => { finish(); console.warn('[lazuli-gpa] version check failed', e); });
+                .catch(e => { stop1(); console.warn('[lazuli-gpa] version check failed', e); });
         });
     } catch (e) {}
 }
 
-// 优先用缓存的新版查表，否则内置表；无论如何先出页面，再触发后台更新
+// 优先用 gzip 缓存的新版查表，否则读包内 gzip；无论如何先触发后台版本检查
 function loadGpaLookup(done) {
     if (gpaLookup) { done && done(); return; }
     gpaStatus = '载入中';
     const repaint = () => {};
     const apply = (data) => { gpaLookup = data; gpaStatus = '已载入'; repaint(); done && done(); };
-    chrome.storage.local.get('gpaLookupCache', (res) => {
-        if (res && res.gpaLookupCache && res.gpaLookupCache.codeGpa) {
-            apply(res.gpaLookupCache);
+    const fail = (e) => { gpaStatus = '失败:' + String(e && e.message || e).slice(0, 40); repaint(); console.warn('[lazuli-gpa] load failed', e); };
+    const loadBuiltin = () => {
+        fetch(gpaLookupUrl()).then(r => {
+            if (!r.ok) throw new Error('gpa lookup HTTP ' + r.status);
+            return r.arrayBuffer();
+        }).then(gpaDecodeGz).then(apply).catch(fail);
+    };
+    chrome.storage.local.get('gpaLookupCacheGz', (res) => {
+        const b64 = res && res.gpaLookupCacheGz;
+        if (b64) {
+            gpaDecodeGz(gpaB64ToBytes(b64)).then(apply).catch(loadBuiltin);
         } else {
-            fetch(gpaLookupUrl()).then(r => {
-                if (!r.ok) throw new Error('gpa lookup HTTP ' + r.status);
-                return r.json();
-            }).then(apply)
-              .catch(e => { gpaStatus = '失败:' + String(e && e.message || e).slice(0, 40); repaint(); console.warn('[lazuli-gpa] load failed', e); });
+            loadBuiltin();
         }
         gpaCheckRemoteUpdate(false);
     });
@@ -149,20 +178,6 @@ function renderGpaToolbar() {
         });
     };
     paint();
-}
-
-function loadGpaLookup(done) {
-    if (gpaLookup) { done && done(); return; }
-    gpaStatus = '载入中';
-    const repaint = () => {};
-    fetch(gpaLookupUrl()).then(r => {
-        if (!r.ok) throw new Error('gpa lookup HTTP ' + r.status);
-        return r.json();
-    }).then(data => {
-        gpaLookup = data;
-        gpaStatus = '已载入'; repaint();
-        done && done();
-    }).catch(e => { gpaStatus = '失败:' + String(e && e.message || e).slice(0, 40); repaint(); console.warn('[lazuli-gpa] load failed', e); });
 }
 
 function clearGpaFromPage() {
@@ -247,7 +262,7 @@ function applyGpaToPage() {
 // 启动：等原插件就绪后挂工具栏 + 注册轻量轮询（仅在开关打开时生效）
 function startGpaModule() {
     const active = () => gpaConfig && (gpaConfig.showCourseGpa || gpaConfig.showTeacherGpa);
-    $(document).ready(async () => {
+    $(document).ready(() => {
         try {
             chrome.storage.local.get('config', (res) => {
                 gpaConfig = (res && res.config) || {};
